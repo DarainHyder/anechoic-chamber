@@ -27,6 +27,7 @@ MUST_BE_IGNORED = (
     "private/recordings/clip.wav",
     "private/testers/tester_log.csv",
     "kaggle_outputs/K1_x/manifest.json",
+    "work/K1/data/esc50/meta.csv",
     ".env",
     ".env.local",
     "stray_recording.m4a",
