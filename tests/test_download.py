@@ -17,7 +17,11 @@ from synth.download import DATASETS, DownloadError
 
 
 class RangeHandler(SimpleHTTPRequestHandler):
-    """Serves files with optional byte-range support, quietly."""
+    """Serves files with byte ranges, quietly. Files under no-range/ ignore ranges;
+    a range starting at an offset listed in FAIL_ONCE fails on its first request."""
+
+    FAIL_ONCE: set[int] = set()
+    REQUESTS: list[str] = []
 
     def log_message(self, format: str, *args: Any) -> None:
         pass
@@ -28,14 +32,21 @@ class RangeHandler(SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         data = path.read_bytes()
-        start = 0
         header = self.headers.get("Range")
-        if header and header.startswith("bytes="):
-            start = int(header[6:].split("-")[0])
+        self.REQUESTS.append(header or "")
+        if header and header.startswith("bytes=") and "/no-range/" not in self.path:
+            first, _, last = header[6:].partition("-")
+            start, end = int(first), int(last) if last else len(data) - 1
+            if start in self.FAIL_ONCE and start > 0:
+                self.FAIL_ONCE.discard(start)
+                self.send_error(503)
+                return
+            body = data[start : end + 1]
             self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         else:
+            body = data
             self.send_response(200)
-        body = data[start:]
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -103,6 +114,79 @@ def test_all_mirrors_failing_raises(tmp_path: Path) -> None:
         download.download(["http://127.0.0.1:9/x"], tmp_path / "x", log=quiet)
 
 
+PAYLOAD = bytes(range(256)) * 41  # 10,496 bytes: 8 spans of 1,312
+
+
+def test_parallel_download_joins_spans_in_order(server: tuple[str, Path], tmp_path: Path) -> None:
+    base, root = server
+    (root / "big.bin").write_bytes(PAYLOAD)
+    RangeHandler.REQUESTS.clear()
+    out = tmp_path / "out"
+    dest = download.download_parallel([f"{base}/big.bin"], out / "big.bin", log=quiet)
+    assert dest.read_bytes() == PAYLOAD
+    assert sum(r.startswith("bytes=") and r != "bytes=0-0" for r in RangeHandler.REQUESTS) == 8
+    assert [p.name for p in out.iterdir()] == ["big.bin"]  # parts and plan cleaned up
+
+
+def test_parallel_download_resumes_parts_after_a_failed_span(
+    server: tuple[str, Path], tmp_path: Path
+) -> None:
+    base, root = server
+    (root / "big.bin").write_bytes(PAYLOAD)
+    RangeHandler.FAIL_ONCE = {1312 * 3}
+    RangeHandler.REQUESTS.clear()
+    dest = download.download_parallel([f"{base}/big.bin"], tmp_path / "big.bin", log=quiet)
+    assert dest.read_bytes() == PAYLOAD
+    spans = [r for r in RangeHandler.REQUESTS if r != "bytes=0-0"]
+    assert len(spans) == 9  # 8 spans, plus only the failed one again
+    assert spans.count("bytes=3936-5247") == 2
+
+
+def test_parallel_download_keeps_bytes_from_an_interrupted_run(
+    server: tuple[str, Path], tmp_path: Path
+) -> None:
+    base, root = server
+    (root / "big.bin").write_bytes(PAYLOAD)
+    (tmp_path / "big.bin.plan").write_text(f"{len(PAYLOAD)}/8")
+    (tmp_path / "big.bin.part0").write_bytes(PAYLOAD[:1000])
+    (tmp_path / "big.bin.part1").write_bytes(PAYLOAD[1312:2624])
+    RangeHandler.REQUESTS.clear()
+    dest = download.download_parallel([f"{base}/big.bin"], tmp_path / "big.bin", log=quiet)
+    assert dest.read_bytes() == PAYLOAD
+    assert "bytes=1000-1311" in RangeHandler.REQUESTS
+    assert not any(r.startswith("bytes=1312-") for r in RangeHandler.REQUESTS)
+
+
+def test_parallel_download_drops_parts_from_another_file(
+    server: tuple[str, Path], tmp_path: Path
+) -> None:
+    base, root = server
+    (root / "big.bin").write_bytes(PAYLOAD)
+    (tmp_path / "big.bin.plan").write_text("999/8")
+    (tmp_path / "big.bin.part0").write_bytes(b"\xff" * 1312)
+    dest = download.download_parallel([f"{base}/big.bin"], tmp_path / "big.bin", log=quiet)
+    assert dest.read_bytes() == PAYLOAD
+
+
+def test_parallel_download_falls_back_when_ranges_are_ignored(
+    server: tuple[str, Path], tmp_path: Path
+) -> None:
+    base, root = server
+    (root / "no-range").mkdir()
+    (root / "no-range/big.bin").write_bytes(PAYLOAD)
+    dest = download.download_parallel([f"{base}/no-range/big.bin"], tmp_path / "big.bin", log=quiet)
+    assert dest.read_bytes() == PAYLOAD
+
+
+def test_parallel_download_tries_the_next_mirror(server: tuple[str, Path], tmp_path: Path) -> None:
+    base, root = server
+    (root / "big.bin").write_bytes(PAYLOAD)
+    urls = ["http://127.0.0.1:9/big.bin", f"{base}/missing.bin", f"{base}/big.bin"]
+    assert download.download_parallel(urls, tmp_path / "b", log=quiet).read_bytes() == PAYLOAD
+    with pytest.raises(DownloadError, match="all mirrors failed"):
+        download.download_parallel(["http://127.0.0.1:9/x"], tmp_path / "x", log=quiet)
+
+
 def make_tar(members: dict[str, bytes]) -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -113,20 +197,31 @@ def make_tar(members: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def test_stream_extract_keeps_only_wanted_members(server: tuple[str, Path], tmp_path: Path) -> None:
+def test_fetch_tar_keeps_only_wanted_members(server: tuple[str, Path], tmp_path: Path) -> None:
     base, root = server
     (root / "c.tar.gz").write_bytes(
         make_tar({"musan/music/a.wav": b"m", "musan/speech/b.wav": b"s", "musan/noise/c.wav": b"n"})
     )
-    dest = tmp_path / "musan"
-    keep = DATASETS["musan"].keep
-    count = download.stream_extract_tar([f"{base}/c.tar.gz"], dest, keep, "musan", log=quiet)
-    assert count == 2
+    musan = download.Dataset("musan", "musan", (f"{base}/c.tar.gz",), "tar", DATASETS["musan"].keep)
+    assert download.fetch(musan, tmp_path / "data", log=quiet) == 2
+    dest = tmp_path / "data/musan"
     assert (dest / "musan/music/a.wav").read_bytes() == b"m"
     assert not (dest / "musan/speech/b.wav").exists()
-    (root / "c.tar.gz").unlink()
-    again = download.stream_extract_tar([f"{base}/c.tar.gz"], dest, keep, "musan", log=quiet)
-    assert again == 2
+    assert not (tmp_path / "data/_archives/musan.tar.gz").exists()
+    (root / "c.tar.gz").unlink()  # a rerun trusts the marker and never downloads again
+    assert download.fetch(musan, tmp_path / "data", log=quiet) == 2
+
+
+def test_fetch_deletes_a_corrupt_archive(server: tuple[str, Path], tmp_path: Path) -> None:
+    base, root = server
+    good = make_tar({"musan/music/a.wav": b"m" * 5000})
+    (root / "c.tar.gz").write_bytes(good[: len(good) // 2])
+    musan = download.Dataset("musan", "musan", (f"{base}/c.tar.gz",), "tar", DATASETS["musan"].keep)
+    with pytest.raises((tarfile.TarError, EOFError)):
+        download.fetch(musan, tmp_path / "data", log=quiet)
+    assert not (tmp_path / "data/_archives/musan.tar.gz").exists()
+    (root / "c.tar.gz").write_bytes(good)
+    assert download.fetch(musan, tmp_path / "data", log=quiet) == 1
 
 
 @pytest.mark.parametrize("name", ["../evil.wav", "/abs/evil.wav", "a/../../evil.wav", "C:evil.wav"])
@@ -139,9 +234,7 @@ def test_unsafe_tar_member_stops_extraction(server: tuple[str, Path], tmp_path: 
     base, root = server
     (root / "bad.tar.gz").write_bytes(make_tar({"../../evil.wav": b"x"}))
     with pytest.raises(DownloadError, match="unsafe"):
-        download.stream_extract_tar(
-            [f"{base}/bad.tar.gz"], tmp_path / "d", lambda _: True, "bad", log=quiet
-        )
+        download.extract_tar(root / "bad.tar.gz", tmp_path / "d", lambda _: True, "bad", log=quiet)
     assert not (tmp_path / "evil.wav").exists()
 
 
