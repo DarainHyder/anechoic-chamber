@@ -20,6 +20,7 @@ HOOKS = ROOT / ".githooks"
         "private/notes.txt",
         "docs/private/consent.pdf",
         "kaggle_outputs/K1_bank/manifest.json",
+        "work/K1/state/full/stage.json",
         "Private/x.txt",
         ".env",
         "api/.env.local",
