@@ -17,7 +17,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import PurePosixPath
 
-BLOCKED_DIRS = {"private", "kaggle_outputs"}
+BLOCKED_DIRS = {"private", "kaggle_outputs", "work"}
 BLOCKED_NAMES = {"clip_log.csv", "tester_log.csv"}
 # Local working files for the coding assistant: kept on the developer's machine only.
 LOCAL_ONLY_PATHS = {"claude.md", "docs/plan.md", "docs/build_protocol.md", "docs/progress.md"}
