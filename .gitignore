@@ -1,6 +1,8 @@
 # Private material: never pushed (the repo is public)
 private/
 kaggle_outputs/
+# Local GPU runs: corpora, model caches and run state (large, re-downloadable)
+work/
 
 # Local-only working files: assistant instructions, plan and log
 CLAUDE.md
