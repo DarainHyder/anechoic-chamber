@@ -25,3 +25,9 @@ explicit_package_bases = true
 [[tool.mypy.overrides]]
 module = ["scipy.*", "soundfile", "pyloudnorm", "pyloudnorm.*", "panns_inference", "panns_inference.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# GPU-only packages, absent in CI: treated as untyped everywhere so local and CI checks agree.
+module = ["torch", "torch.*", "transformers", "transformers.*"]
+ignore_missing_imports = true
+follow_imports = "skip"
