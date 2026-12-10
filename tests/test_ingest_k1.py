@@ -47,12 +47,30 @@ def good_metrics(mixtures: int = 200) -> dict[str, Any]:
     }
 
 
-def build(folder: Path, metrics: dict[str, Any] | None = None, clips: int = 80) -> Path:
+def good_calibration() -> dict[str, Any]:
+    return {
+        "negatives": 600,
+        "any_trigger_false_alarm_rate": 0.08,
+        "groups": {
+            g: {"threshold": 0.05, "false_alarm_rate": 0.02} for g in realism.TRIGGER_GROUPS
+        },
+        "recall": {g: {"clips": 30, "recall": 0.5} for g in realism.TRIGGER_GROUPS},
+    }
+
+
+def build(
+    folder: Path,
+    metrics: dict[str, Any] | None = None,
+    clips: int = 80,
+    calibration: dict[str, Any] | None = None,
+) -> Path:
     metrics = metrics or good_metrics()
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "metrics.json").write_text(json.dumps(metrics))
     for name in ("REPORT.md", "DATA_CARD.md", "DATA_ATTRIBUTION.md", "freesound_bank.jsonl"):
         (folder / name).write_text("x")
+    (folder / "realworld_candidates.jsonl").write_text('{"freesound_id": 1}\n')
+    (folder / "judge_calibration.json").write_text(json.dumps(calibration or good_calibration()))
     count = metrics["mixtures"]["mixtures"]
     (folder / "mixture_checks.jsonl").write_text("{}\n" * count)
     for i in range(min(20, count)):
@@ -177,3 +195,25 @@ def test_main_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert ingest_K1.main(["--dir", str(build(tmp_path / "good"))]) == 0
     assert "accepted" in capsys.readouterr().out
     assert ingest_K1.main(["--dir", str(build(tmp_path / "short", clips=3))]) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"any_trigger_false_alarm_rate": 0.2}, "false alarm rate 0.2"),
+        ({"negatives": 50}, "calibrated on 50 windows"),
+        ({"groups": {"clicks": {"threshold": 0.1}}}, "no threshold for"),
+    ],
+)
+def test_a_badly_calibrated_judge_is_reported(
+    tmp_path: Path, change: dict[str, Any], problem: str
+) -> None:
+    result = ingest_K1.check(build(tmp_path / "out", calibration={**good_calibration(), **change}))
+    assert any(problem in p for p in result.problems), result.problems
+
+
+def test_judge_thresholds_and_recall_are_reported(tmp_path: Path) -> None:
+    result = ingest_K1.check(build(tmp_path / "out"))
+    assert result.ok, result.problems
+    assert result.facts["judge_thresholds"]["typing"] == 0.05
+    assert result.facts["judge_recall"]["clicks"] == 0.5
