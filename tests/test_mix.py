@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from synth import audio, mix
@@ -120,6 +120,7 @@ def test_crop_pads_short_clips_and_cuts_long_ones() -> None:
 
 
 @settings(max_examples=100, deadline=None)
+@example(position=10324, length=1600, seed=280)  # once kept only the burst's faded tail
 @given(
     position=st.integers(0, 30 * SAMPLE_RATE - 800),
     length=st.integers(1600, 3 * SAMPLE_RATE),
