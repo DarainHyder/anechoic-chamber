@@ -1,7 +1,8 @@
-"""Kaggle K1: build the trigger bank, the locked real-world test set and CLAP embeddings.
+"""K1: build the trigger bank, the locked real-world test set and CLAP embeddings.
 
-The notebook only sets up Kaggle (GPU, secrets, models) and calls run(). Everything
-here can run locally with stand-in models, which is how the tests exercise it.
+The runner (scripts/run_k1_local.py) only sets up the GPU, secrets and models, then
+calls run(). Everything here runs with stand-in models too, which is how the tests
+exercise it.
 Each stage leaves state behind, so a restarted run continues where it stopped.
 """
 
@@ -22,14 +23,14 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from eval import realworld
+from eval import judge_calibration, realworld
 from eval.realworld import RealWorldClip
 from synth import audio, data_card, freesound, realism, splits, vocab
 from synth.audio import SAMPLE_RATE, Audio
 from synth.freesound import FreesoundClient, Manifest
 from synth.licences import normalise, release_allowed
 from synth.mix import ClipRef, MixConfig, MixtureSampler, Pools
-from synth.realism import Tagger
+from synth.realism import Detection, Tagger
 from synth.sources import SOURCES
 from synth.splits import Assignment
 
@@ -101,7 +102,6 @@ class K1Config:
     realworld_size: int = realworld.TARGET_SIZE
     realworld_seconds: tuple[float, float] = (5.0, 60.0)
     realworld_min_speech: float = 0.3
-    realworld_min_trigger: float = 0.1
     mix_splits: tuple[str, ...] = splits.SPLITS
     mixtures: int = 20
     samples: int = 5
@@ -214,7 +214,7 @@ def window_scores(tagger: Tagger, signal: Audio, group: str) -> tuple[float, flo
     return speech, trigger
 
 
-def build_realworld(cfg: K1Config, deps: Deps) -> list[RealWorldClip]:
+def build_realworld(cfg: K1Config, deps: Deps, judge: Detection) -> list[RealWorldClip]:
     state = cfg.state_dir / "realworld_test_set.json"
     if state.is_file():
         deps.log("real-world test set: reusing the locked set from state")
@@ -228,27 +228,53 @@ def build_realworld(cfg: K1Config, deps: Deps) -> list[RealWorldClip]:
     total = sum(len(qs) for qs in queries.values()) * cfg.realworld_per_query
     progress = Progress("real-world candidates", total, deps.log)
     found: list[RealWorldClip] = []
+    records: list[dict[str, Any]] = []  # every search hit, so thresholds can be revisited
     seen: set[int] = set()
     for scene, scene_queries in queries.items():
         group = realworld.SCENE_TRIGGER[scene]
+        threshold = judge.thresholds[group]
         for query in scene_queries:
             for sound in deps.client.iter_search(query, filters, cfg.realworld_per_query):
                 progress.step()
                 sound_id = int(sound["id"])
-                licence = normalise(str(sound.get("license", "")))
-                if sound_id in seen or not release_allowed(licence):
+                if sound_id in seen:
                     continue
                 seen.add(sound_id)
-                try:
-                    data = deps.client.fetch_preview(sound)
-                except freesound.FreesoundError as error:
-                    deps.log(f"skip {sound_id}: {error}")
+                licence = normalise(str(sound.get("license", "")))
+                record: dict[str, Any] = {
+                    "freesound_id": sound_id,
+                    "username": str(sound.get("username", "")),
+                    "licence": licence,
+                    "scene": scene,
+                    "query": query,
+                    "duration": float(sound.get("duration", 0.0)),
+                }
+                records.append(record)
+                if not release_allowed(licence):
+                    record["status"] = "licence"
                     continue
                 path = candidates_dir / f"{sound_id}.ogg"
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
+                if path.is_file():  # kept from an earlier run: no second download
+                    data = path.read_bytes()
+                else:
+                    try:
+                        data = deps.client.fetch_preview(sound)
+                    except freesound.FreesoundError as error:
+                        deps.log(f"skip {sound_id}: {error}")
+                        record["status"] = "fetch_failed"
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
                 speech, trigger = window_scores(deps.tagger, audio.load(path), group)
-                if speech >= cfg.realworld_min_speech and trigger >= cfg.realworld_min_trigger:
+                passed = speech >= cfg.realworld_min_speech and trigger >= threshold
+                record.update(
+                    status="judged",
+                    speech_score=round(speech, 4),
+                    trigger_score=round(trigger, 4),
+                    trigger_threshold=threshold,
+                    passed=passed,
+                )
+                if passed:
                     found.append(
                         RealWorldClip(
                             freesound_id=sound_id,
@@ -262,20 +288,80 @@ def build_realworld(cfg: K1Config, deps: Deps) -> list[RealWorldClip]:
                             trigger_score=round(trigger, 4),
                         )
                     )
+    (cfg.state_dir / "realworld_candidates.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in records), encoding="utf-8"
+    )
     chosen = realworld.select(found, cfg.realworld_size)
-    deps.log(f"real-world test set: {len(found)} candidates passed the judge, {len(chosen)} chosen")
+    judged = sum(r.get("status") == "judged" for r in records)
+    deps.log(
+        f"real-world test set: {len(records)} search hits, {judged} judged, "
+        f"{len(found)} passed the judge, {len(chosen)} chosen"
+    )
     clips_dir = cfg.realworld_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
     for clip in chosen:
-        shutil.move(
-            str(candidates_dir / f"{clip.freesound_id}.ogg"), clips_dir / f"{clip.freesound_id}.ogg"
-        )
-    shutil.rmtree(candidates_dir, ignore_errors=True)
+        name = f"{clip.freesound_id}.ogg"
+        shutil.copyfile(candidates_dir / name, clips_dir / name)
     if not chosen:
         return []
     created = datetime.now(UTC).date().isoformat()
     realworld.write_lock(chosen, state, created)
     return chosen
+
+
+# ---- judge calibration (held-out audio only) -----------------------------------------
+
+CALIBRATION_BEDS = 300
+
+
+def validation_pools(cfg: K1Config) -> Pools:
+    """Speech, music, noise and room pools from the validation split only."""
+    inv = inventory(replace(cfg, mix_splits=(splits.VAL,)), [], [])
+    # The sampler insists on a trigger pool; a bed with no events never draws from it.
+    unused = {"none": [ClipRef("none", data=np.zeros(SAMPLE_RATE, dtype=np.float32))]}
+    return Pools(
+        speech=inv.speech, triggers=unused, music=inv.music, noise=inv.noise, rirs=inv.rirs
+    )
+
+
+def calibration_negatives(cfg: K1Config, require_codec: bool) -> list[Audio]:
+    """Trigger-free beds built exactly like the mixtures (voices, music, noise, room, codec)
+    from validation-split audio the mixtures never use. Each gives the whole bed, as the
+    false-trigger check hears it, and a random 2 s window, as the trigger check hears it."""
+    pools = validation_pools(cfg)
+    if not pools.speech:
+        return []
+    config = MixConfig(event_count_probs=(1.0, 0.0, 0.0), require_codec=require_codec)
+    sampler = MixtureSampler(pools, config, seed=cfg.seed + 1)  # other draws than the mixtures
+    rng = np.random.default_rng(cfg.seed)
+    length = realism.EVENT_WINDOW_SECONDS
+    windows: list[Audio] = []
+    for index in range(CALIBRATION_BEDS):
+        bed = sampler.sample(index).mixture
+        start = float(rng.uniform(0.0, max(0.0, config.seconds - length)))
+        windows += [bed, realism.window(bed, start, length)]
+    return windows
+
+
+def calibration_positives(
+    cfg: K1Config, collected: Sequence[freesound.ClipRecord], test_set: Sequence[RealWorldClip]
+) -> dict[str, list[Audio]]:
+    """Validation-split clips that people labelled (ESC-50 fold 4, FSD50K), loudest 2 s.
+    Taken before CLAP curation, so CLAP has no say in how the judge is checked."""
+    test_users = realworld.uploaders(test_set)
+    paths: dict[str, list[Path]] = {group: [] for group in TRIGGERS}
+    for group, path, fold in esc50_clips(cfg.data_dir / "esc50"):
+        if splits.esc50(path.name, fold).split == splits.VAL:
+            paths[group].append(path)
+    for r in collected:
+        item = f"fs:{r.freesound_id}"
+        if r.origin == "fsd50k" and splits.freesound(item, r.username, test_users).split == "val":
+            paths[r.group].append(cfg.bank_dir / r.file)
+    window = realism.EVENT_WINDOW_SECONDS
+    return {
+        group: [judge_calibration.loudest_window(audio.load(p), window) for p in found]
+        for group, found in paths.items()
+    }
 
 
 # ---- trigger bank ----------------------------------------------------------------------
@@ -501,7 +587,7 @@ def embeddings(
     return payload, agreement
 
 
-def mixtures(cfg: K1Config, deps: Deps, inv: Inventory) -> dict[str, Any]:
+def mixtures(cfg: K1Config, deps: Deps, inv: Inventory, judge: Detection) -> dict[str, Any]:
     pools = Pools(
         speech=inv.speech, triggers=inv.triggers, music=inv.music, noise=inv.noise, rirs=inv.rirs
     )
@@ -513,7 +599,7 @@ def mixtures(cfg: K1Config, deps: Deps, inv: Inventory) -> dict[str, Any]:
     saved = 0
     for index in range(cfg.mixtures):
         m = sampler.sample(index)
-        checks.append(realism.check(m, mix_config, deps.tagger))
+        checks.append(realism.check(m, mix_config, deps.tagger, judge))
         if m.spec.events and saved < cfg.samples:
             for part, signal in (("mixture", m.mixture), ("trigger", m.trigger), ("bed", m.bed)):
                 audio.save(cfg.out_dir / "samples" / f"{index:03d}_{part}.wav", signal)
@@ -580,11 +666,20 @@ def report(metrics: Mapping[str, Any]) -> str:
         verdict = {True: "PASS", False: "FAIL", None: "NOT MEASURED"}[result["passed"]]
         lines.append(f"| {name} | {result['target']} | {shown} | {verdict} |")
     rw = metrics["realworld"]
+    judge = metrics["judge"]
     lines += [
         "",
         "## Data",
         "",
-        f"- Real-world test set: {rw['size']} of {rw['target']} clips.",
+        f"- Real-world test set: {rw['size']} of {rw['target']} clips "
+        f"({rw.get('search_hits')} search hits, {rw.get('judged')} judged, "
+        f"{rw.get('passed_judge')} passed the judge).",
+        f"- Judge thresholds (false alarms {judge['target_false_alarm_per_trigger']} per "
+        f"trigger on {judge['negatives']} trigger-free windows; any trigger "
+        f"{judge['any_trigger_false_alarm_rate']}): "
+        f"{ {g: round(v['threshold'], 4) for g, v in judge['groups'].items()} }.",
+        f"- Judge recall on held-out labelled clips: "
+        f"{ {g: (v['recall'], v['clips']) for g, v in judge['recall'].items()} } (recall, clips).",
         f"- Trigger bank (Freesound): {metrics['bank']['clips']} clips, per group "
         f"{metrics['bank']['per_group']}.",
         f"- Mixture trigger pools: {metrics['pools']['triggers']}.",
@@ -639,15 +734,36 @@ def run(cfg: K1Config, deps: Deps, clap_model: str = "laion/clap-htsat-fused") -
         downloads[name] = deps.fetch(name, cfg.data_dir)
         log(f"download {name}: {downloads[name]} files in {time.monotonic() - t0:.0f}s")
 
-    test_set = build_realworld(cfg, deps)
+    negatives = calibration_negatives(cfg, deps.require_codec)
+    calibration = judge_calibration.calibrate(deps.tagger, negatives)
+    judge = judge_calibration.detection(calibration)
+    thresholds = {g: round(v["threshold"], 4) for g, v in calibration["groups"].items()}
+    log(f"judge thresholds from {calibration['negatives']} trigger-free windows: {thresholds}")
+
+    test_set = build_realworld(cfg, deps, judge)
     if test_set:
         shutil.copy(
             cfg.state_dir / "realworld_test_set.json", cfg.out_dir / "realworld_test_set.json"
         )
+    candidates_file = cfg.state_dir / "realworld_candidates.jsonl"
+    candidates = (
+        [json.loads(line) for line in candidates_file.read_text().splitlines()]
+        if (candidates_file.is_file())
+        else []
+    )
+    if candidates:
+        shutil.copy(candidates_file, cfg.out_dir / "realworld_candidates.jsonl")
     collected = build_bank(cfg, deps, realworld.uploaders(test_set))
     bank, curation = curate_bank(cfg, deps, collected)
     (cfg.out_dir / "freesound_bank.jsonl").write_text(
         "".join(json.dumps(asdict(r)) + "\n" for r in bank), encoding="utf-8"
+    )
+
+    calibration["recall"] = judge_calibration.recall(
+        deps.tagger, calibration_positives(cfg, collected, test_set), judge
+    )
+    (cfg.out_dir / "judge_calibration.json").write_text(
+        json.dumps(calibration, indent=2), encoding="utf-8"
     )
 
     inv = inventory(cfg, bank, test_set)
@@ -660,7 +776,7 @@ def run(cfg: K1Config, deps: Deps, clap_model: str = "laion/clap-htsat-fused") -
     payload, agreement = embeddings(cfg, deps, inv, clap_model)
     (cfg.out_dir / "embeddings.json").write_text(json.dumps(payload), encoding="utf-8")
 
-    mixture_summary = mixtures(cfg, deps, inv)
+    mixture_summary = mixtures(cfg, deps, inv, judge)
 
     split_counts = splits.counts(inv.assignments)
     generated = datetime.now(UTC).date().isoformat()
@@ -678,7 +794,14 @@ def run(cfg: K1Config, deps: Deps, clap_model: str = "laion/clap-htsat-fused") -
         "smoke": cfg.smoke,
         "repo_commit": cfg.repo_commit,
         "downloads": downloads,
-        "realworld": {"size": len(test_set), "target": cfg.realworld_size},
+        "realworld": {
+            "size": len(test_set),
+            "target": cfg.realworld_size,
+            "search_hits": len(candidates),
+            "judged": sum(c.get("status") == "judged" for c in candidates),
+            "passed_judge": sum(bool(c.get("passed")) for c in candidates),
+        },
+        "judge": calibration,
         "bank": {"clips": len(bank), "collected": len(collected), "per_group": per_group},
         "curation": curation,
         "pools": {
