@@ -1,7 +1,7 @@
 """Automated realism checks for generated mixtures.
 
 Structure checks (clipping, ratio ranges) need no model. Presence checks use an
-independent AudioSet tagger (PANNs on Kaggle) that is never used in training:
+independent AudioSet tagger (PANNs) that is never used in training:
 it should hear speech in mixtures with speech, the trigger near loud trigger
 events, and no trigger in trigger-free mixtures.
 """
@@ -9,7 +9,7 @@ events, and no trigger in trigger-free mixtures.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -73,10 +73,16 @@ def in_top_k(probs: NDArray[np.floating], labels: Sequence[str], group: str, k: 
 
 @dataclass(frozen=True)
 class Detection:
+    """Default rule: score at least threshold, or a group label in the top k. A group with
+    a calibrated threshold (eval.judge_calibration) uses only that threshold."""
+
     threshold: float = 0.1
     top_k: int = 10
+    thresholds: Mapping[str, float] = field(default_factory=dict)
 
     def hears(self, probs: NDArray[np.floating], labels: Sequence[str], group: str) -> bool:
+        if group in self.thresholds:
+            return group_score(probs, labels, group) >= self.thresholds[group]
         return group_score(probs, labels, group) >= self.threshold or in_top_k(
             probs, labels, group, self.top_k
         )
