@@ -1,4 +1,4 @@
-"""Validate Kaggle K1 outputs, then (with --apply) copy the accepted results into the repo.
+"""Validate K1 outputs, then (with --apply) copy the accepted results into the repo.
 
     python -m scripts.ingest_K1                    check kaggle_outputs/K1_data_bank/
     python -m scripts.ingest_K1 --apply            also write the test-set lock and data card
@@ -6,8 +6,9 @@
 
 Checks: manifest present and pinned to a commit, every listed file present with a
 matching sha256, no unlisted files (a sign of leftovers from another run),
-required outputs present, metric sanity, the test-set lock intact, and a full
-run rather than a smoke test.
+required outputs present, metric sanity, a calibrated judge (thresholds for every
+trigger, false alarms within the gate), the test-set lock intact, and a full run
+rather than a smoke test.
 """
 
 from __future__ import annotations
@@ -35,7 +36,10 @@ REQUIRED = (
     "DATA_ATTRIBUTION.md",
     "freesound_bank.jsonl",
     "mixture_checks.jsonl",
+    "judge_calibration.json",
+    "realworld_candidates.jsonl",
 )
+MIN_CALIBRATION_WINDOWS = 200
 EMBEDDING_DIM = 512
 PHRASES = 300
 
@@ -95,7 +99,7 @@ def check(folder: Path) -> Result:
 
     metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
     if metrics.get("smoke"):
-        result.problems.append("this is a smoke-test output; run the full notebook")
+        result.problems.append("this is a smoke-test output; run the full K1 run")
 
     mix = metrics["mixtures"]
     checks = (folder / "mixture_checks.jsonl").read_text(encoding="utf-8").splitlines()
@@ -114,6 +118,7 @@ def check(folder: Path) -> Result:
         if gate["passed"] is False:
             result.problems.append(f"gate {name}: {gate['actual']} against target {gate['target']}")
     result.facts["clean_trigger_detect_rate"] = mix.get("clean_trigger_detect_rate")
+    check_calibration(folder, result)
     leaks = metrics["leakage"]
     if leaks["groups_in_two_splits"] or leaks["test_uploaders_in_train"]:
         result.problems.append(f"leakage found: {leaks}")
@@ -144,6 +149,28 @@ def check(folder: Path) -> Result:
     return result
 
 
+def check_calibration(folder: Path, result: Result) -> None:
+    calibration = json.loads((folder / "judge_calibration.json").read_text(encoding="utf-8"))
+    groups = calibration.get("groups", {})
+    missing = [g for g in realism.TRIGGER_GROUPS if "threshold" not in groups.get(g, {})]
+    if missing:
+        result.problems.append(f"judge calibration has no threshold for {missing}")
+        return
+    if calibration.get("negatives", 0) < MIN_CALIBRATION_WINDOWS:
+        result.problems.append(
+            f"judge calibrated on {calibration.get('negatives')} windows, "
+            f"expected at least {MIN_CALIBRATION_WINDOWS}"
+        )
+    false_alarms = calibration.get("any_trigger_false_alarm_rate")
+    limit = realism.GATE["false_trigger_rate"]
+    if false_alarms is None or false_alarms > limit:
+        result.problems.append(f"judge false alarm rate {false_alarms} is above {limit}")
+    result.facts["judge_thresholds"] = {g: groups[g]["threshold"] for g in realism.TRIGGER_GROUPS}
+    result.facts["judge_recall"] = {
+        g: v.get("recall") for g, v in calibration.get("recall", {}).items()
+    }
+
+
 def apply(folder: Path, root: Path = ROOT) -> list[str]:
     """Copy accepted outputs into the repo. Only call after check() passed."""
     copies = {
@@ -161,7 +188,7 @@ def apply(folder: Path, root: Path = ROOT) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate Kaggle K1 outputs.")
+    parser = argparse.ArgumentParser(description="Validate K1 outputs.")
     parser.add_argument("--dir", type=Path, default=DEFAULT_DIR)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
