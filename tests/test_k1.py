@@ -114,12 +114,14 @@ class FakeFreesound:
 
 
 class AllTriggersTagger(FakeTagger):
-    """Hears speech and every trigger type in any audio."""
+    """Hears speech always, and every trigger type wherever a click burst is (bursts
+    peak near 1; the speech-like stand-in stays under 0.5)."""
 
     def __call__(self, signal: np.ndarray) -> np.ndarray:
         probs = super().__call__(signal)
+        score = 0.3 if float(np.max(np.abs(signal), initial=0.0)) > 0.6 else 0.01
         for name in ("Chewing, mastication", "Sniff", "Clicking", "Typing"):
-            probs[self.labels.index(name)] = 0.3
+            probs[self.labels.index(name)] = score
         return probs
 
 
@@ -338,3 +340,51 @@ def test_metrics_report_curation_and_clean_upper_bound(
     assert metrics["mixtures"]["clean_trigger_detect_rate"] is not None
     report = (root / "outputs" / "K1_data_bank" / "REPORT.md").read_text()
     assert "Clean trigger alone" in report and "Bank curation" in report
+
+
+def test_judge_is_calibrated_and_every_candidate_is_kept(
+    first_run: tuple[Path, dict[str, Any], list[str]],
+) -> None:
+    root, metrics, logs = first_run
+    out = root / "outputs" / "K1_data_bank"
+    calibration = json.loads((out / "judge_calibration.json").read_text())
+    assert set(calibration["groups"]) == set(k1.TRIGGERS)
+    assert calibration["negatives"] == 2 * k1.CALIBRATION_BEDS  # whole bed + 2 s window each
+    assert calibration["any_trigger_false_alarm_rate"] <= 0.10  # the false_trigger_rate gate
+    # ESC-50 fold 4 holds one mouse click; fold 1, 2 and 5 clips never calibrate the judge.
+    assert calibration["recall"]["clicks"]["clips"] >= 1
+    assert calibration["recall"]["typing"]["recall"] in (None, 1.0)
+    assert metrics["judge"] == calibration
+    assert any("judge thresholds" in line for line in logs)
+
+    rows = [
+        json.loads(line) for line in (out / "realworld_candidates.jsonl").read_text().splitlines()
+    ]
+    statuses = {row["status"] for row in rows}
+    assert "judged" in statuses and statuses <= {"judged", "licence", "fetch_failed"}
+    for row in rows:
+        if row["status"] == "licence":  # recorded, never fetched or judged
+            assert "trigger_score" not in row
+    judged = [row for row in rows if row["status"] == "judged"]
+    assert all(
+        {"speech_score", "trigger_score", "trigger_threshold", "passed"} <= set(r) for r in judged
+    )
+    assert metrics["realworld"]["judged"] == len(judged)
+    assert metrics["realworld"]["passed_judge"] >= metrics["realworld"]["size"] == 4
+    kept = list((root / "realworld" / "candidates").glob("*.ogg"))
+    assert len(kept) == len(judged)  # audio stays, so thresholds can change without downloads
+
+
+def test_calibration_beds_come_only_from_the_validation_split(tmp_path: Path) -> None:
+    cfg, _ = make(tmp_path, FakeFreesound(), [])
+    fake_fetch("librispeech-dev-clean", cfg.data_dir)
+    train = (
+        cfg.data_dir / "librispeech-train-clean-100/LibriSpeech/train-clean-100/19/1/19-1-0.flac"
+    )
+    wav(train, speechlike(5, 19), "FLAC")
+    pools = k1.validation_pools(cfg)
+    assert len(pools.speech) == 3
+    assert all("dev-clean" in str(ref.path) for ref in pools.speech)
+    windows = k1.calibration_negatives(cfg, require_codec=False)
+    assert len(windows) == 2 * k1.CALIBRATION_BEDS
+    assert sorted({len(w) for w in windows}) == [2 * SAMPLE_RATE, 4 * SAMPLE_RATE]
