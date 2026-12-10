@@ -195,9 +195,9 @@ def crop_active(
     if not powers.size or powers.max() <= 0:
         return crop(signal, length, rng)
     loud = np.flatnonzero(powers >= powers.max() * 10 ** (-relative_db / 10))
-    frame = int(loud[int(rng.integers(0, loud.size))])
-    centre = frame * FRAME + FRAME // 2
-    start = centre - int(rng.integers(0, length))
+    first = int(loud[int(rng.integers(0, loud.size))]) * FRAME
+    # The whole loud frame lies inside the window, not just one of its samples.
+    start = first - int(rng.integers(0, max(1, length - FRAME + 1)))
     start = max(0, min(start, len(signal) - length))
     return signal[start : start + length].astype(np.float32)
 
