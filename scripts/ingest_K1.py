@@ -117,6 +117,7 @@ def check(folder: Path) -> Result:
         result.facts[name] = gate["actual"]
         if gate["passed"] is False:
             result.problems.append(f"gate {name}: {gate['actual']} against target {gate['target']}")
+    result.facts["trigger_detect_rate"] = mix.get("trigger_detect_rate")
     result.facts["clean_trigger_detect_rate"] = mix.get("clean_trigger_detect_rate")
     check_calibration(folder, result)
     leaks = metrics["leakage"]
