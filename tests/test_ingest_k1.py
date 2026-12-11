@@ -38,6 +38,7 @@ def good_metrics(mixtures: int = 200) -> dict[str, Any]:
         "trigger_detect_rate": 0.7,
         "false_trigger_rate": 0.05,
         "clean_trigger_detect_rate": 0.8,
+        "trigger_retention_rate": 0.875,
     }
     mix["gate"] = realism.gate_results(mix)
     return {
@@ -105,6 +106,7 @@ def test_a_good_folder_is_accepted(tmp_path: Path) -> None:
     assert result.problems == []
     assert result.facts["realworld_size"] == 80
     assert result.facts["clean_trigger_detect_rate"] == 0.8
+    assert result.facts["trigger_detect_rate"] == 0.7
 
 
 def test_missing_manifest(tmp_path: Path) -> None:
@@ -134,10 +136,10 @@ def test_smoke_output_is_not_accepted(tmp_path: Path) -> None:
 
 def test_failed_gate_is_reported(tmp_path: Path) -> None:
     metrics = good_metrics()
-    metrics["mixtures"]["trigger_detect_rate"] = 0.29
+    metrics["mixtures"]["trigger_retention_rate"] = 0.29
     metrics["mixtures"]["gate"] = realism.gate_results(metrics["mixtures"])
     found = problems(build(tmp_path / "out", metrics))
-    assert any("gate trigger_detect_rate: 0.29" in p for p in found)
+    assert any("gate trigger_retention_rate: 0.29" in p for p in found)
 
 
 def test_short_test_set_is_reported(tmp_path: Path) -> None:
