@@ -120,7 +120,7 @@ class K1Config:
             realworld_per_query=25,
             realworld_queries_per_scene=None,
             mix_splits=(splits.TRAIN,),
-            mixtures=200,
+            mixtures=600,
             clap_max_clips=300,
         )
 
@@ -174,18 +174,32 @@ def esc50_clips(root: Path) -> list[tuple[str, Path, int]]:
 
 
 def fsd50k_ids(root: Path, per_group: int) -> dict[str, list[int]]:
-    """Freesound IDs per trigger group from FSD50K's dev and eval label files."""
-    ids: dict[str, set[int]] = {group: set() for group in FSD50K_CLASSES}
-    lookup = {cls.lower(): group for group, classes in FSD50K_CLASSES.items() for cls in classes}
+    """Freesound IDs per trigger group from FSD50K's dev and eval label files.
+
+    FSD50K labels whole clips, so a clip tagged Tick can be a chiming clock. A clip is
+    kept only if every label is one of its group's classes or a parent label FSD50K
+    always adds with them (for example Clock with Tick-tock)."""
+    rows: list[set[str]] = []
+    fnames: list[int] = []
     for path in sorted(root.glob("**/*.csv")):
         if path.stem not in {"dev", "eval"}:
             continue
         with path.open(encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle):
-                for label in row.get("labels", "").split(","):
-                    group = lookup.get(label.strip().lower())
-                    if group:
-                        ids[group].add(int(row["fname"]))
+                rows.append({label.strip().lower() for label in row.get("labels", "").split(",")})
+                fnames.append(int(row["fname"]))
+
+    def parents(cls: str) -> set[str]:
+        having = [labels for labels in rows if cls in labels]
+        return set.intersection(*having) - {cls} if having else set()
+
+    ids: dict[str, set[int]] = {group: set() for group in FSD50K_CLASSES}
+    for group, classes in FSD50K_CLASSES.items():
+        own = {cls.lower() for cls in classes}
+        allowed = own.union(*(parents(cls) for cls in own))
+        for fname, labels in zip(fnames, rows, strict=True):
+            if labels & own and labels <= allowed:
+                ids[group].add(fname)
     return {group: sorted(found)[:per_group] for group, found in ids.items() if found}
 
 
@@ -375,6 +389,17 @@ def build_bank(
     gt_dir = cfg.data_dir / "fsd50k-ground-truth"
     ids = fsd50k_ids(gt_dir, cfg.fsd50k_per_group) if gt_dir.is_dir() else {}
     deps.log(f"FSD50K IDs per group: { {g: len(v) for g, v in ids.items()} }")
+    if ids:  # drop clips an earlier, looser label rule collected; collect() then tops up
+        records = manifest.load()
+        wanted = [
+            r for r in records if r.origin != "fsd50k" or r.freesound_id in ids.get(r.group, [])
+        ]
+        if len(wanted) < len(records):
+            deps.log(f"trigger bank: dropped {len(records) - len(wanted)} FSD50K clips")
+            manifest.path.write_text(
+                "".join(json.dumps(asdict(r), ensure_ascii=False) + "\n" for r in wanted),
+                encoding="utf-8",
+            )
     queries = {group: TRIGGER_QUERIES[group] for group in TRIGGERS}
     candidates = chain(
         freesound.id_candidates(deps.client, ids, filters),
@@ -685,10 +710,13 @@ def report(metrics: Mapping[str, Any]) -> str:
         f"- Mixture trigger pools: {metrics['pools']['triggers']}.",
         f"- CLAP audio-to-text agreement: {metrics['embeddings']['accuracy']} "
         f"(nearest text group per trigger: {metrics['embeddings']['nearest_text_group']}).",
-        f"- Trigger detection by trigger: {metrics['mixtures']['trigger_detect_rate_by_trigger']}.",
+        f"- Trigger heard in the mixture: {metrics['mixtures']['trigger_detect_rate']}, by trigger "
+        f"{metrics['mixtures']['trigger_detect_rate_by_trigger']}.",
         f"- Clean trigger alone, same windows (upper bound): "
         f"{metrics['mixtures'].get('clean_trigger_detect_rate')}, by trigger "
         f"{metrics['mixtures'].get('clean_trigger_detect_rate_by_trigger')}.",
+        f"- Retention (mixture / alone) by trigger: "
+        f"{metrics['mixtures'].get('trigger_retention_rate_by_trigger')}.",
         f"- Bank curation (CLAP): {metrics.get('curation')}.",
         "",
         "Listen to `samples/` and look at `spectrograms/` before accepting these numbers.",
