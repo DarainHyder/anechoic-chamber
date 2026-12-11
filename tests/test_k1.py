@@ -13,7 +13,7 @@ import pytest
 import soundfile as sf
 
 from eval import realworld
-from synth import audio, k1, vocab
+from synth import audio, freesound, k1, vocab
 from synth.audio import SAMPLE_RATE
 from synth.freesound import FreesoundClient, Response
 from tests.test_mix import burst, speechlike
@@ -285,7 +285,7 @@ def test_full_config_is_bigger_than_smoke() -> None:
     full = k1.K1Config.full(**paths)
     smoke = k1.K1Config(**paths)
     assert not full.smoke and smoke.smoke
-    assert full.mixtures == 200 and full.realworld_size == 80
+    assert full.mixtures == 600 and full.realworld_size == 80
     assert full.mix_splits == ("train",)
     assert set(k1.SMOKE_DATASETS) <= set(full.datasets)
 
@@ -388,3 +388,47 @@ def test_calibration_beds_come_only_from_the_validation_split(tmp_path: Path) ->
     windows = k1.calibration_negatives(cfg, require_codec=False)
     assert len(windows) == 2 * k1.CALIBRATION_BEDS
     assert sorted({len(w) for w in windows}) == [2 * SAMPLE_RATE, 4 * SAMPLE_RATE]
+
+
+def write_labels(root: Path, rows: Sequence[tuple[int, str]]) -> None:
+    path = root / "FSD50K.ground_truth" / "dev.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(f'{fname},"{labels}",m,train\n' for fname, labels in rows)
+    path.write_text("fname,labels,mids,split\n" + body)
+
+
+def test_fsd50k_clips_with_labels_from_outside_the_group_are_left_out(tmp_path: Path) -> None:
+    write_labels(
+        tmp_path,
+        [
+            (1, "Tick-tock,Clock,Mechanisms"),  # Clock and Mechanisms always come with it
+            (2, "Tick-tock,Clock,Mechanisms,Chime,Bell"),  # a chiming clock
+            (3, "Tick,Cat"),
+            (4, "Typing,Computer_keyboard"),
+            (5, "Typing,Clicking"),  # two triggers at once: neither group's alone
+            (6, "Tick"),
+            (7, "Clicking"),
+        ],
+    )
+    assert k1.fsd50k_ids(tmp_path, per_group=10) == {"clicks": [1, 6, 7], "typing": [4]}
+
+
+def test_bank_drops_fsd50k_clips_a_looser_rule_collected(tmp_path: Path) -> None:
+    logs: list[str] = []
+    cfg, deps = make(tmp_path, FakeFreesound(), logs)
+    for folder in (cfg.data_dir, cfg.bank_dir, cfg.state_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+    write_labels(cfg.data_dir / "fsd50k-ground-truth", [(9001, "Typing,Computer_keyboard")])
+
+    def record(freesound_id: int, origin: str) -> freesound.ClipRecord:
+        return freesound.ClipRecord(
+            freesound_id, "n", "u", "CC0", "", [], 1.0, "", "typing", origin, "typing/x.ogg", ""
+        )
+
+    stale, searched = record(7, "fsd50k"), record(8, "search:typing")
+    manifest = freesound.Manifest(cfg.state_dir / "freesound_bank.jsonl")
+    manifest.append(stale)
+    manifest.append(searched)
+    ids = {r.freesound_id for r in k1.build_bank(cfg, deps, [])}
+    assert 7 not in ids and 8 in ids
+    assert any("dropped 1 FSD50K clips" in line for line in logs)
