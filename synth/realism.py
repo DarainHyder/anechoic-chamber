@@ -1,7 +1,7 @@
 """Automated realism checks for generated mixtures.
 
 Structure checks (clipping, ratio ranges) need no model. Presence checks use an
-independent AudioSet tagger (PANNs) that is never used in training:
+independent AudioSet tagger (PANNs, AST, or their mean) that is never used in training:
 it should hear speech in mixtures with speech, the trigger near loud trigger
 events, and no trigger in trigger-free mixtures.
 """
@@ -30,8 +30,19 @@ TAG_GROUPS: dict[str, tuple[str, ...]] = {
         "Narration, monologue",
     ),
     "chewing_eating": ("Chewing, mastication", "Biting", "Crunch"),
-    "sniffing_breathing": ("Sniff", "Breathing", "Snort", "Gasp", "Pant", "Wheeze"),
-    "clicks": ("Clicking", "Tick", "Tap", "Clickety-clack"),
+    # Sneezes, snoring and throat clearing are in the bank on purpose (ESC-50, searches).
+    "sniffing_breathing": (
+        "Sniff",
+        "Breathing",
+        "Snort",
+        "Gasp",
+        "Pant",
+        "Wheeze",
+        "Sneeze",
+        "Snoring",
+        "Throat clearing",
+    ),
+    "clicks": ("Clicking", "Tick", "Tap", "Clickety-clack", "Tick-tock"),
     "typing": ("Typing", "Computer keyboard", "Typewriter", "Clickety-clack"),
 }
 TRIGGER_GROUPS = ("chewing_eating", "sniffing_breathing", "clicks", "typing")
@@ -40,7 +51,9 @@ GATE = {
     "clipped_count": 0,
     "tbr_in_range_rate": 1.0,
     "speech_detect_rate": 0.90,
-    "trigger_detect_rate": 0.60,
+    # Share of what the judge hears in the trigger alone that it still hears in the mixture,
+    # same windows. An absolute rate measured the judge: it hears ~0.55 of clean triggers.
+    "trigger_retention_rate": 0.60,
     "false_trigger_rate": 0.10,
 }
 DETECTION_MIN_TBR_DB = 5.0
@@ -211,8 +224,19 @@ def summarise(checks: Sequence[MixtureCheck]) -> dict[str, Any]:
     metrics["clean_trigger_detect_rate_by_trigger"] = {
         k: _rate(v) for k, v in sorted(by_trigger_clean.items())
     }
+    metrics["trigger_retention_rate"] = _retention(
+        metrics["trigger_detect_rate"], metrics["clean_trigger_detect_rate"]
+    )
+    metrics["trigger_retention_rate_by_trigger"] = {
+        k: _retention(metrics["trigger_detect_rate_by_trigger"].get(k), v)
+        for k, v in metrics["clean_trigger_detect_rate_by_trigger"].items()
+    }
     metrics["gate"] = gate_results(metrics)
     return metrics
+
+
+def _retention(mixed: float | None, clean: float | None) -> float | None:
+    return mixed / clean if mixed is not None and clean else None
 
 
 def gate_results(metrics: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -266,7 +290,7 @@ def render_spectrogram(m: Mixture, path: Path, title: str) -> None:
     plt.close(figure)
 
 
-class PannsTagger:  # pragma: no cover - runs on Kaggle with a GPU and internet
+class PannsTagger:  # pragma: no cover - needs the GPU model
     """PANNs Cnn14 (32 kHz) via the panns-inference package."""
 
     sample_rate = 32_000
@@ -284,3 +308,49 @@ class PannsTagger:  # pragma: no cover - runs on Kaggle with a GPU and internet
         upsampled = audio.resample(signal, SAMPLE_RATE, self.sample_rate)
         clipwise, _ = self.model.inference(upsampled[None, :])
         return np.asarray(clipwise[0], dtype=np.float32)
+
+
+class AstTagger:  # pragma: no cover - needs the GPU model
+    """Audio Spectrogram Transformer fine-tuned on AudioSet (BSD-3-Clause), via transformers."""
+
+    name = "MIT/ast-finetuned-audioset-10-10-0.4593"
+
+    def __init__(self, device: str = "cuda") -> None:
+        import torch
+        from transformers import ASTFeatureExtractor, ASTForAudioClassification
+
+        self.torch = torch
+        self.device = device
+        self.features = ASTFeatureExtractor.from_pretrained(self.name)
+        self.model = ASTForAudioClassification.from_pretrained(self.name).to(device).eval()
+        id2label = self.model.config.id2label
+        self.labels: Sequence[str] = [id2label[i] for i in range(len(id2label))]
+        missing = missing_labels(self.labels)
+        if missing:
+            raise RuntimeError(f"tagger is missing expected labels: {missing}")
+
+    def __call__(self, signal: Audio) -> NDArray[np.floating]:
+        inputs = self.features(signal, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        with self.torch.no_grad():
+            logits = self.model(**inputs.to(self.device)).logits[0]
+        return np.asarray(self.torch.sigmoid(logits).float().cpu().numpy(), dtype=np.float32)
+
+
+class MeanTagger:
+    """Averages several taggers' probabilities, label by label, in the first one's order.
+    Two judges built differently miss different sounds, so their mean hears more."""
+
+    def __init__(self, taggers: Sequence[Tagger]) -> None:
+        self.taggers = list(taggers)
+        self.labels: Sequence[str] = list(self.taggers[0].labels)
+        self.orders = []
+        for tagger in self.taggers:
+            index = {name: i for i, name in enumerate(tagger.labels)}
+            missing = [name for name in self.labels if name not in index]
+            if missing:
+                raise ValueError(f"taggers disagree on labels, for example {missing[:3]}")
+            self.orders.append(np.array([index[name] for name in self.labels]))
+
+    def __call__(self, signal: Audio) -> NDArray[np.floating]:
+        probs = [np.asarray(t(signal))[o] for t, o in zip(self.taggers, self.orders, strict=True)]
+        return np.asarray(np.mean(probs, axis=0), dtype=np.float32)
