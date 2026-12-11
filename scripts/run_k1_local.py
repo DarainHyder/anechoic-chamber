@@ -4,7 +4,8 @@
     python -m scripts.run_k1_local             full run; outputs in kaggle_outputs/K1_data_bank/
 
 The same steps as kaggle/notebooks/K1_data_bank.ipynb, without Kaggle: all logic is
-synth.k1.run(). Corpora, run state and model caches (Hugging Face, torch, PANNs) live
+synth.k1.run(). The judge is the mean of PANNs and AST (synth.realism.MeanTagger).
+Corpora, run state and model caches (Hugging Face, torch, PANNs) live
 under work/, so nothing is written outside the project folder. FREESOUND_API_KEY is
 read from .env. Every stage saves state, so rerunning the same command resumes.
 A full run needs about 35 GB free and refuses uncommitted changes to tracked files,
@@ -122,10 +123,11 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - needs 
         checkpoint.unlink()
     download.download_parallel(PANNS_URLS, checkpoint)
 
-    from synth.realism import PannsTagger
+    from synth.realism import AstTagger, MeanTagger, PannsTagger
 
-    tagger = PannsTagger(device=device)
+    tagger = MeanTagger([PannsTagger(device=device), AstTagger(device=device)])
     embed_audio, embed_text, extra_versions = load_clap(device)
+    extra_versions["judge"] = f"mean of PANNs Cnn14 and {AstTagger.name}"
     make_cfg = k1.K1Config if args.smoke else k1.K1Config.full
     cfg = make_cfg(**paths, seed=SEED, repo_commit=commit)
     deps = k1.Deps(
