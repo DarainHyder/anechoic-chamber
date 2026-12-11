@@ -5,8 +5,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 from synth import realism
+from synth.audio import Audio
 from synth.mix import MixConfig, MixtureSampler
 from synth.realism import TAG_GROUPS, Detection, MixtureCheck
 from tests.test_mix import NO_CODEC, pools
@@ -120,7 +122,7 @@ def test_summary_rates_and_gate() -> None:
     assert summary["false_trigger_rate"] == pytest.approx(0.1)
     assert summary["speech_detect_rate"] == 1.0
     gate = summary["gate"]
-    assert gate["trigger_detect_rate"]["passed"] is True
+    assert "trigger_detect_rate" not in gate  # it measured the judge; retention is the gate
     assert gate["false_trigger_rate"]["passed"] is True
     assert gate["clipped_count"]["passed"] is True
 
@@ -166,3 +168,55 @@ def test_clean_trigger_is_judged_in_the_same_window() -> None:
     assert "clean_trigger_detect_rate" in summary
     assert "clean_trigger_detect_rate_by_trigger" in summary
     assert "clean_trigger_detect_rate" not in summary["gate"]  # information, not a gate
+
+
+def test_retention_is_mixture_rate_over_clean_rate_on_the_same_windows() -> None:
+    heard = {"trigger_heard": True, "clean_trigger_heard": True}
+    checks = (
+        [make_check(index=i, strongest_trigger="typing", **heard) for i in range(3)]
+        + [make_check(index=3, strongest_trigger="typing", trigger_heard=False,
+                      clean_trigger_heard=True)]
+        + [make_check(index=4 + i, strongest_trigger="clicks", trigger_heard=False,
+                      clean_trigger_heard=False) for i in range(2)]
+    )  # fmt: skip
+    summary = realism.summarise(checks)
+    assert summary["trigger_detect_rate"] == pytest.approx(0.5)
+    assert summary["clean_trigger_detect_rate"] == pytest.approx(4 / 6)
+    assert summary["trigger_retention_rate"] == pytest.approx(0.75)
+    assert summary["trigger_retention_rate_by_trigger"] == {"clicks": None, "typing": 0.75}
+    assert summary["gate"]["trigger_retention_rate"]["passed"] is True
+
+
+def test_retention_below_target_fails_and_no_clean_hits_is_not_measured() -> None:
+    low = [make_check(index=0, clean_trigger_heard=True, trigger_heard=False),
+           make_check(index=1, clean_trigger_heard=True, trigger_heard=True)]  # fmt: skip
+    assert realism.summarise(low)["gate"]["trigger_retention_rate"]["passed"] is False
+    deaf = [make_check(index=0, clean_trigger_heard=False, trigger_heard=False)]
+    assert realism.summarise(deaf)["gate"]["trigger_retention_rate"]["passed"] is None
+
+
+def test_judge_labels_cover_what_the_bank_holds_on_purpose() -> None:
+    assert {"Sneeze", "Snoring", "Throat clearing"} <= set(TAG_GROUPS["sniffing_breathing"])
+    assert "Tick-tock" in TAG_GROUPS["clicks"]
+
+
+class FixedTagger:
+    def __init__(self, labels: Sequence[str], probs: Sequence[float]) -> None:
+        self.labels: Sequence[str] = list(labels)
+        self.probs = np.array(probs, dtype=np.float32)
+
+    def __call__(self, signal: Audio) -> NDArray[np.floating]:
+        return self.probs
+
+
+def test_mean_tagger_averages_label_by_label_across_label_orders() -> None:
+    first = FixedTagger(["Speech", "Typing", "Sniff"], [0.8, 0.2, 0.0])
+    second = FixedTagger(["Sniff", "Speech", "Typing"], [0.4, 0.2, 0.6])
+    mean = realism.MeanTagger([first, second])
+    assert mean.labels == ["Speech", "Typing", "Sniff"]
+    assert mean(np.zeros(16, dtype=np.float32)).tolist() == pytest.approx([0.5, 0.4, 0.2])
+
+
+def test_mean_tagger_refuses_taggers_with_different_labels() -> None:
+    with pytest.raises(ValueError, match="disagree"):
+        realism.MeanTagger([FixedTagger(["Speech"], [1.0]), FixedTagger(["Music"], [1.0])])
